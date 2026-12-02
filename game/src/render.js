@@ -4,6 +4,7 @@
 // number is rebuilt only when the number changes, so a frame allocates nothing.
 import { COMBO, FIELD, FONT, LIVES, PALETTE, POWER } from './config.js';
 import { KIND_COIN, KIND_DART, KIND_METEOR, KIND_POWER, POWER_DOUBLE, POWER_MAGNET, POWER_SHIELD, POWER_SLOW } from './world.js';
+import { formatScoreLine } from './scores.js';
 
 export const SCREEN_TITLE = 'title';
 export const SCREEN_PLAY = 'play';
@@ -76,6 +77,59 @@ export function createRenderer(canvas) {
   const comboLabel = cachedLabel('COMBO x');
   const finalLabel = cachedLabel('SCORE ');
   const bestLabel = cachedLabel('BEST ');
+  // Set once per frame from fx: with reduce motion on, the shake stills, the starfield
+  // holds steady and the danger edge stops pulsing (it stays, dimmer, so the warning holds).
+  let reduceMotion = false;
+
+  /** The floating texts, the danger edge, the hit flash and the milestone banner. */
+  function drawOverlay(state, fx, screen) {
+    if (fx && fx.popups) {
+      context.textBaseline = 'middle';
+      for (let index = 0; index < fx.popups.length; index += 1) {
+        const pop = fx.popups[index];
+        context.globalAlpha = Math.max(0, Math.min(1, (pop.life / pop.maxLife) * 1.5));
+        context.font = `bold ${pop.big ? 26 : 18}px ${FONT}`;
+        context.fillStyle = pop.color;
+        context.textAlign = 'center';
+        context.fillText(pop.text, pop.x, pop.y);
+      }
+      context.globalAlpha = 1;
+    }
+    // One life left: a soft red edge, pulsing (steady when motion is reduced), so the
+    // player reads the danger in the corner of the eye without looking away from the storm.
+    if (state.lives === 1 && screen === SCREEN_PLAY) {
+      const pulse = reduceMotion ? 0.3 : 0.22 + 0.14 * Math.sin(state.elapsed * 6);
+      const edge = context.createRadialGradient(FIELD.width / 2, FIELD.height / 2, FIELD.height * 0.42, FIELD.width / 2, FIELD.height / 2, FIELD.width * 0.74);
+      edge.addColorStop(0, 'rgba(255, 77, 109, 0)');
+      edge.addColorStop(1, `rgba(255, 77, 109, ${pulse.toFixed(3)})`);
+      context.fillStyle = edge;
+      context.fillRect(0, 0, FIELD.width, FIELD.height);
+    }
+    if (fx && fx.flash > 0) {
+      context.globalAlpha = Math.min(0.35, fx.flash * 0.3);
+      context.fillStyle = '#ffffff';
+      context.fillRect(0, 0, FIELD.width, FIELD.height);
+      context.globalAlpha = 1;
+    }
+    if (fx && fx.banner && fx.banner.t > 0) {
+      context.globalAlpha = Math.min(1, fx.banner.t);
+      text(fx.banner.text, FIELD.width / 2, 210, 44, PALETTE.coin, 'center');
+      context.globalAlpha = 1;
+    }
+  }
+
+  /** The local best runs, a slim table on the field's right, clear of the centred panel. */
+  function drawScoreTable(scores) {
+    const x = FIELD.width - 258;
+    let y = 286;
+    context.textBaseline = 'top';
+    text('BEST RUNS', x + 110, y, 20, PALETTE.player, 'center');
+    y += 36;
+    for (let index = 0; index < scores.length && index < 5; index += 1) {
+      text(formatScoreLine(index, scores[index]), x, y, 16, index === 0 ? PALETTE.coin : PALETTE.muted, 'left');
+      y += 28;
+    }
+  }
 
   function resize() {
     const ratio = window.devicePixelRatio || 1;
@@ -105,7 +159,8 @@ export function createRenderer(canvas) {
     context.fillRect(0, 0, FIELD.width, FIELD.height);
     for (let index = 0; index < STARS.length; index += 1) {
       const star = STARS[index];
-      const twinkle = 0.35 + 0.65 * Math.abs(Math.sin(state.elapsed * star.speed + star.phase));
+      // With reduce motion the starfield holds at one steady brightness instead of twinkling.
+      const twinkle = reduceMotion ? 0.7 : 0.35 + 0.65 * Math.abs(Math.sin(state.elapsed * star.speed + star.phase));
       context.globalAlpha = twinkle;
       context.fillStyle = '#cdd8ff';
       context.fillRect(star.x, star.y, star.r, star.r);
@@ -318,14 +373,15 @@ export function createRenderer(canvas) {
     text(prompt, FIELD.width / 2, y + height - 40, 24, PALETTE.coin, 'center');
   }
 
-  const TITLE_LINES = ['Dodge the neon storm. Catch the gold coins.', 'Chain coins for a combo up to x5.', 'Grab orbs: shield, slow, magnet, double.', 'Move with ← → / A D or the mouse. P pauses, M mutes.', ''];
+  const TITLE_LINES = ['Dodge the storm, catch the coins: arrows, A D, mouse, gamepad.', 'Chain coins for a combo up to x5.', 'Grab orbs: shield, slow, magnet, double.', 'P pause · M mute · N reduce motion · R restarts from pause', ''];
   const PAUSED_LINES = ['The storm will wait for you.'];
   const OVER_LINES = ['', '', ''];
 
   /** Paint one frame: the field, then the HUD or a panel for the screen the game is on.
    *  `fx` is optional: { shake } in pixels, applied as a random offset this frame. */
   function draw(state, screen, best, fx) {
-    const shake = fx && fx.shake ? fx.shake : 0;
+    reduceMotion = !!(fx && fx.reduceMotion);
+    const shake = !reduceMotion && fx && fx.shake ? fx.shake : 0;
     const ox = shake ? (Math.random() * 2 - 1) * shake : 0;
     const oy = shake ? (Math.random() * 2 - 1) * shake : 0;
     context.setTransform(1, 0, 0, 1, 0, 0);
@@ -336,16 +392,20 @@ export function createRenderer(canvas) {
     if (screen === SCREEN_TITLE) {
       TITLE_LINES[4] = bestLabel(best);
       drawPanel('NEON DODGE', TITLE_LINES, 'Press Space or click to start');
+      if (fx && fx.scores && fx.scores.length > 0) drawScoreTable(fx.scores);
+      drawOverlay(state, fx, screen);
       return;
     }
     drawHud(state);
-    if (screen === SCREEN_PAUSED) drawPanel('Paused', PAUSED_LINES, 'Press P to resume');
+    if (screen === SCREEN_PAUSED) drawPanel('Paused', PAUSED_LINES, 'Press P to resume, R to restart');
     else if (screen === SCREEN_OVER) {
       OVER_LINES[0] = finalLabel(state.score);
       OVER_LINES[1] = bestLabel(best);
       OVER_LINES[2] = `Coins ${state.coins}   Near misses ${state.nearMisses}   Wave ${state.level}`;
       drawPanel('Game over', OVER_LINES, 'Press Space or click to play again');
+      if (fx && fx.scores && fx.scores.length > 0) drawScoreTable(fx.scores);
     }
+    drawOverlay(state, fx, screen);
   }
 
   resize();

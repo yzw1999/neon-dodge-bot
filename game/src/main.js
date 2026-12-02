@@ -5,16 +5,38 @@
 //
 // ?seed=N fixes the falling pattern. ?shot=start|play|power|end (with &seed=N) stages that scene
 // instead of running the loop, paints it twice and sets window.__shotReady for a screenshot.
-import { BEST_KEY, FIELD, LIVES, STEP } from './config.js';
+import { FIELD, LIVES, STEP } from './config.js';
 import { createRandom } from './random.js';
 import { createWorld, EVENT_CLOSE, EVENT_COIN, EVENT_HIT, EVENT_OVER, EVENT_POWER, EVENT_SHIELD, EVENT_WAVE } from './world.js';
-import { ACTION_CONFIRM, ACTION_MUTE, ACTION_PAUSE, createInput } from './input.js';
+import { ACTION_CONFIRM, ACTION_MOTION, ACTION_MUTE, ACTION_PAUSE, ACTION_RESTART, createInput } from './input.js';
 import { createAudio } from './audio.js';
+import { createPopups } from './popups.js';
+import { loadScores, recordScore, topScore } from './scores.js';
 import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
-import { stageShot } from './shots.js';
+import { autopilot, stageShot } from './shots.js';
 
 /** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
 const MAX_FRAME = 0.25;
+
+/** Where the mute and reduce-motion choices are kept between visits (this browser only). */
+const MUTE_KEY = 'neon-dodge.muted';
+const MOTION_KEY = 'neon-dodge.reduce-motion';
+
+function readFlag(key) {
+  try {
+    return window.localStorage.getItem(key) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function saveFlag(key, value) {
+  try {
+    window.localStorage.setItem(key, value ? '1' : '0');
+  } catch {
+    // Storage can be off (private windows): the choice then lasts this visit only.
+  }
+}
 
 const params = new URLSearchParams(window.location.search);
 const shot = params.get('shot');
@@ -25,22 +47,6 @@ const canvas = document.getElementById('game');
 const status = document.getElementById('status');
 const world = createWorld(createRandom(seed));
 const renderer = createRenderer(canvas);
-
-function readBest() {
-  try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
-  } catch {
-    return 0;
-  }
-}
-
-function saveBest(value) {
-  try {
-    window.localStorage.setItem(BEST_KEY, String(value));
-  } catch {
-    // Storage can be off (private windows): the best score then lasts this visit only.
-  }
-}
 
 function runShot(name) {
   const scene = stageShot(name, world);
@@ -57,11 +63,19 @@ function runShot(name) {
 function runGame() {
   const input = createInput(canvas);
   const audio = createAudio();
+  const popups = createPopups();
   let screen = SCREEN_TITLE;
-  let best = readBest();
+  let best = topScore();
   let accumulator = 0;
   let last = performance.now();
   let shake = 0;
+  // The hit flash (1 fades to 0), the milestone banner, and the score the next banner salutes.
+  let flash = 0;
+  let banner = null;
+  let nextMilestone = 5000;
+  // The player's choices, kept between visits: sound off and motion reduced start applied.
+  let reduceMotion = readFlag(MOTION_KEY);
+  if (readFlag(MUTE_KEY)) audio.toggleMute();
 
   // Screen readers (and anyone watching the page's text) hear the screen changes and each hit.
   function announce(message) {
@@ -71,6 +85,10 @@ function runGame() {
   function startGame() {
     world.reset();
     accumulator = 0;
+    popups.clear();
+    flash = 0;
+    banner = null;
+    nextMilestone = 5000;
     screen = SCREEN_PLAY;
     audio.unlock();
     audio.wave();
@@ -80,20 +98,28 @@ function runGame() {
   function endGame() {
     screen = SCREEN_OVER;
     audio.over();
-    if (world.state.score > best) {
-      best = world.state.score;
-      saveBest(best);
-    }
-    announce(`Game over. Score ${world.state.score}. Best ${best}.`);
+    // The run goes into the local top-5 table; the title and this panel show it from now on.
+    const placed = recordScore(world.state.score, world.state.coins, world.state.level);
+    if (placed.list.length > 0) best = placed.list[0].score;
+    announce(placed.rank > 0
+      ? `Game over. Score ${world.state.score}. New on the best runs: place ${placed.rank}.`
+      : `Game over. Score ${world.state.score}. Best ${best}.`);
   }
 
   function handleActions() {
     const actions = input.takeActions();
     if (actions & ACTION_MUTE) {
       const muted = audio.toggleMute();
+      saveFlag(MUTE_KEY, muted);
       announce(muted ? 'Sound off.' : 'Sound on.');
     }
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startGame();
+    if (actions & ACTION_MOTION) {
+      reduceMotion = !reduceMotion;
+      saveFlag(MOTION_KEY, reduceMotion);
+      announce(reduceMotion ? 'Reduce motion on: no shake, steady stars.' : 'Reduce motion off.');
+    }
+    if (actions & ACTION_RESTART && screen === SCREEN_PAUSED) startGame();
+    else if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startGame();
     else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
       screen = SCREEN_PAUSED;
       announce('Paused.');
@@ -121,18 +147,41 @@ function runGame() {
 
   function step() {
     if (screen === SCREEN_TITLE) {
-      world.step(STEP, 0, true);
+      // Attract mode: a simple autopilot plays a harmless demo behind the title panel, so
+      // the first screen already shows the game moving (nothing can be hit, nothing scores).
+      world.step(STEP, autopilot(world.state, 0.55), true);
       return;
     }
     const events = world.step(STEP, steerDirection(), false);
-    if (events & EVENT_COIN) audio.coin(world.state.combo);
-    if (events & EVENT_POWER) audio.power();
+    const player = world.state.player;
+    const px = player.x + player.width / 2;
+    const py = player.y - 10;
+    // What a pickup just paid, combo and double included, for the floating score text.
+    const gained = (base) => base * world.multiplier() * (world.state.doubleT > 0 ? 2 : 1);
+    if (events & EVENT_COIN) {
+      audio.coin(world.state.combo);
+      popups.spawn(px, py, `+${gained(10)}`, '#f2c94c');
+    }
+    if (events & EVENT_POWER) {
+      audio.power();
+      popups.spawn(px, py, 'POWER UP', '#37f2c3');
+    }
+    if (events & EVENT_CLOSE) {
+      audio.tick();
+      popups.spawn(px, py - 16, `+${gained(5)} CLOSE`, '#ffd23e');
+    }
     if (events & EVENT_WAVE) audio.wave();
     if (events & EVENT_SHIELD) audio.shield();
-    if (events & EVENT_CLOSE) audio.tick();
     if (events & EVENT_HIT) {
       audio.hit();
       shake = 14;
+      flash = 1;
+      popups.spawn(px, py, world.state.shield ? 'SHIELD!' : '-1 LIFE', '#ff4d6d');
+    }
+    // Every 5,000 points earns a short salute, then the next one is armed.
+    if (world.state.score >= nextMilestone) {
+      banner = { text: `${nextMilestone.toLocaleString('en-US')} POINTS`, t: 1.6 };
+      nextMilestone += 5000;
     }
     if (events & EVENT_OVER) endGame();
     else if (events & EVENT_HIT) announce(world.state.lives === 1 ? 'Hit. 1 life left.' : `Hit. ${world.state.lives} lives left.`);
@@ -152,7 +201,20 @@ function runGame() {
       accumulator = 0;
     }
     shake *= 0.88;
-    renderer.draw(world.state, screen, best, { shake });
+    flash = Math.max(0, flash - 0.06);
+    if (banner !== null) {
+      banner.t -= STEP;
+      if (banner.t <= 0) banner = null;
+    }
+    popups.step(STEP);
+    renderer.draw(world.state, screen, best, {
+      shake,
+      flash,
+      banner,
+      reduceMotion,
+      popups: popups.list(),
+      scores: screen === SCREEN_TITLE || screen === SCREEN_OVER ? loadScores() : null,
+    });
   }
 
   // Leaving the tab pauses a running game rather than letting blocks fall unseen.

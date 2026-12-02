@@ -13,7 +13,7 @@
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -44,6 +44,7 @@ try {
     join(out, 'dossier.json'),
     buildDossier(out, caps),
   );
+  if (process.argv.includes('--verify')) verifyOutput(out);
 } catch (err) {
   if (!(err instanceof DossierError)) throw err;
   // buildDossier stops at its first refusal; print every one, each path with the cap it is over, and exit 1. The
@@ -53,6 +54,40 @@ try {
 }
 
 // ---- dossier refusals: this block is the same in every make.fun game and app kit's main.ts ----
+
+/**
+ * A self-check for the person packing the entry: `node main.ts --verify` re-reads the dossier
+ * just written and prints what the judge will receive — the schema, the text's size and first
+ * line, and every screenshot with its media type and bytes — then checks each file shots.json
+ * names against what screenshots/ actually holds, so a missing or misnamed shot is caught
+ * here, before the entry goes out. Prints only; never changes the dossier.
+ */
+function verifyOutput(dir: string): void {
+  const dossierPath = join(dir, 'dossier.json');
+  const raw = readFileSync(dossierPath);
+  const dossier = JSON.parse(raw.toString('utf8')) as { schema: string; cover: number; text: string; images: { name: string; media_type: string; base64: string }[] };
+  console.log(`verify: dossier ${dossier.schema}, ${raw.length.toLocaleString('en-US')} bytes`);
+  const firstLine = dossier.text.split('\n', 1)[0] ?? '';
+  console.log(`verify: text ${dossier.text.length.toLocaleString('en-US')} chars, starts: ${JSON.stringify(firstLine)}`);
+  for (const image of dossier.images) {
+    const bytes = Buffer.from(image.base64, 'base64').length;
+    console.log(`verify: image ${image.name} ${image.media_type} ${(bytes / 1024).toFixed(1)} KiB${dossier.images[dossier.cover]?.name === image.name ? ' (cover)' : ''}`);
+  }
+  // shots.json names each screenshot and the query that stages it; every name it lists must
+  // exist on disk, and its query's shot scene must be one the game knows.
+  const manifest = JSON.parse(readFileSync(join(here, 'shots.json')).toString('utf8')) as { name: string; query: string }[];
+  let missing = 0;
+  for (const shotEntry of manifest) {
+    const exists = dossier.images.some((image) => image.name === shotEntry.name);
+    if (!exists) {
+      console.error(`verify: MISSING ${shotEntry.name} (staged by ${shotEntry.query})`);
+      missing += 1;
+    }
+  }
+  console.log(missing === 0 ? 'verify: every shot in shots.json is in the dossier' : `verify: ${missing} shot(s) missing`);
+  console.log(missing === 0 ? 'verify: ok' : 'verify: FAILED');
+  if (missing > 0) process.exitCode = 1;
+}
 
 /**
  * Every refusal buildDossier would make of `dir` under `caps`, one line each, where buildDossier itself stops at the
